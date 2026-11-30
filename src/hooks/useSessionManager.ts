@@ -2,8 +2,8 @@ import { useEffect, useState, useCallback, useRef } from 'react';
 import { Session } from '@supabase/supabase-js';
 import { supabase } from '@/integrations/supabase/client';
 
-const SESSION_REFRESH_INTERVAL = 10 * 60 * 1000; // 10 minutes
-const SESSION_WARNING_THRESHOLD = 5 * 60 * 1000; // 5 minutes before expiry
+const SESSION_WARNING_THRESHOLD = 3 * 60 * 1000; // 3 minutes before expiry
+const EXPIRY_CHECK_INTERVAL = 60 * 1000; // Check every 60 seconds (in-memory only, 0 network/DB calls)
 
 interface UseSessionManagerReturn {
   sessionExpiringSoon: boolean;
@@ -14,10 +14,12 @@ interface UseSessionManagerReturn {
 export const useSessionManager = (session: Session | null): UseSessionManagerReturn => {
   const [sessionExpiringSoon, setSessionExpiringSoon] = useState(false);
   const [timeUntilExpiry, setTimeUntilExpiry] = useState<number | null>(null);
-  const refreshIntervalRef = useRef<NodeJS.Timeout | null>(null);
-  const expiryCheckIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const isRefreshingRef = useRef(false);
 
+  // Manual or demand-driven refresh
   const refreshSession = useCallback(async (): Promise<boolean> => {
+    if (isRefreshingRef.current) return false;
+    isRefreshingRef.current = true;
     try {
       const { data, error } = await supabase.auth.refreshSession();
       if (error) {
@@ -30,6 +32,8 @@ export const useSessionManager = (session: Session | null): UseSessionManagerRet
     } catch (error) {
       console.error('Session refresh error:', error);
       return false;
+    } finally {
+      isRefreshingRef.current = false;
     }
   }, []);
 
@@ -44,56 +48,46 @@ export const useSessionManager = (session: Session | null): UseSessionManagerRet
     const now = Date.now();
     const remaining = expiresAt - now;
 
-    setTimeUntilExpiry(remaining);
+    setTimeUntilExpiry(remaining > 0 ? remaining : 0);
 
+    // Only flag expiring soon if within the warning threshold and not expired yet
     if (remaining <= SESSION_WARNING_THRESHOLD && remaining > 0) {
       setSessionExpiringSoon(true);
     } else {
       setSessionExpiringSoon(false);
     }
+  }, [session]);
 
-    // Auto-refresh if we're in the warning zone
-    if (remaining <= SESSION_WARNING_THRESHOLD && remaining > 0) {
-      refreshSession();
-    }
-  }, [session, refreshSession]);
-
-  // Set up automatic session refresh
+  // Periodic memory check (does NOT issue network or DB calls)
   useEffect(() => {
     if (!session) {
-      if (refreshIntervalRef.current) {
-        clearInterval(refreshIntervalRef.current);
-        refreshIntervalRef.current = null;
-      }
-      if (expiryCheckIntervalRef.current) {
-        clearInterval(expiryCheckIntervalRef.current);
-        expiryCheckIntervalRef.current = null;
-      }
+      setSessionExpiringSoon(false);
+      setTimeUntilExpiry(null);
       return;
     }
 
-    // Refresh session periodically
-    refreshIntervalRef.current = setInterval(() => {
-      refreshSession();
-    }, SESSION_REFRESH_INTERVAL);
-
-    // Check expiry more frequently
-    expiryCheckIntervalRef.current = setInterval(() => {
-      checkSessionExpiry();
-    }, 30 * 1000); // Check every 30 seconds
-
-    // Initial check
+    // Initial check in memory
     checkSessionExpiry();
 
+    const intervalId = setInterval(() => {
+      checkSessionExpiry();
+    }, EXPIRY_CHECK_INTERVAL);
+
+    return () => clearInterval(intervalId);
+  }, [session, checkSessionExpiry]);
+
+  // Sync state when Supabase's native auto-refresh updates the session
+  useEffect(() => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, newSession) => {
+      if (event === 'TOKEN_REFRESHED' && newSession) {
+        setSessionExpiringSoon(false);
+      }
+    });
+
     return () => {
-      if (refreshIntervalRef.current) {
-        clearInterval(refreshIntervalRef.current);
-      }
-      if (expiryCheckIntervalRef.current) {
-        clearInterval(expiryCheckIntervalRef.current);
-      }
+      subscription.unsubscribe();
     };
-  }, [session, refreshSession, checkSessionExpiry]);
+  }, []);
 
   return {
     sessionExpiringSoon,
@@ -101,3 +95,4 @@ export const useSessionManager = (session: Session | null): UseSessionManagerRet
     refreshSession,
   };
 };
+
